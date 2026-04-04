@@ -67,7 +67,7 @@ router.post('/register', upload.single('profilePhoto'), async (req, res) => {
         );
 
         // Use deployed backend URL
-        const verificationLink = `http://localhost:5000/auth/verify-email?token=${verificationToken}`;
+        const verificationLink = `https://backend-noisewatch-mix.vercel.app/auth/verify-email?token=${verificationToken}`;
 
         // Send verification email via Gmail SMTP
         await transporter.sendMail({
