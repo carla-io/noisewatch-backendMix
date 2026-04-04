@@ -126,6 +126,10 @@ app.use((req, res) => {
 
 // ================== START ==================
 const PORT = process.env.PORT || 5000;
-app.listen(PORT, () => {
+if (process.env.NODE_ENV !== 'production' || process.env.VERCEL !== '1') {
+  app.listen(PORT, () => {
     console.log(`\n🚀 Server running on http://localhost:${PORT}\n`);
-});
+  });
+}
+
+module.exports = app;
