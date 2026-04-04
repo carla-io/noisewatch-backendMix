@@ -1,0 +1,324 @@
+const express = require('express');
+const router = express.Router();
+const User = require('../models/User');
+const NoiseReport = require('../models/Report');
+
+const getDateRange = (period, date = new Date(), startDate = null, endDate = null) => {
+  if (period === 'custom' && startDate && endDate) {
+    return { start: new Date(startDate), end: new Date(endDate) };
+  }
+  const start = new Date(date);
+  const end = new Date(date);
+  switch (period) {
+    case 'daily':
+      start.setHours(0, 0, 0, 0); end.setHours(23, 59, 59, 999); break;
+    case 'weekly': {
+      const day = start.getDay();
+      const diff = start.getDate() - day + (day === 0 ? -6 : 1);
+      start.setDate(diff); start.setHours(0, 0, 0, 0);
+      end.setDate(start.getDate() + 6); end.setHours(23, 59, 59, 999); break;
+    }
+    case 'monthly':
+      start.setDate(1); start.setHours(0, 0, 0, 0);
+      end.setMonth(start.getMonth() + 1); end.setDate(0); end.setHours(23, 59, 59, 999); break;
+    case 'yearly':
+      start.setMonth(0, 1); start.setHours(0, 0, 0, 0);
+      end.setMonth(11, 31); end.setHours(23, 59, 59, 999); break;
+    default:
+      start.setDate(start.getDate() - 7); start.setHours(0, 0, 0, 0); end.setHours(23, 59, 59, 999);
+  }
+  return { start, end };
+};
+
+const formatTimeAgo = (timestamp) => {
+  const now = new Date();
+  const date = new Date(timestamp);
+  const diffMs = now - date;
+  const diffMins = Math.floor(diffMs / 60000);
+  const diffHours = Math.floor(diffMins / 60);
+  const diffDays = Math.floor(diffHours / 24);
+  if (diffMins < 1) return 'Just now';
+  if (diffMins < 60) return `${diffMins}m ago`;
+  if (diffHours < 24) return `${diffHours}h ago`;
+  if (diffDays < 7) return `${diffDays}d ago`;
+  return date.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+};
+
+// ========== DASHBOARD ==========
+router.get('/dashboard', async (req, res) => {
+  try {
+    const { period = 'weekly', startDate, endDate } = req.query;
+    const dateRange = getDateRange(period, new Date(), startDate, endDate);
+
+    const totalUsers = await User.countDocuments();
+    const activeUsers = await NoiseReport.distinct('userId', {
+      createdAt: { $gte: dateRange.start, $lte: dateRange.end }
+    }).then(ids => ids.length);
+    const newUsers = await User.countDocuments({ createdAt: { $gte: dateRange.start, $lte: dateRange.end } });
+
+    const userByType = await User.aggregate([
+      { $group: { _id: '$userType', count: { $sum: 1 } } },
+      { $project: { type: '$_id', count: 1, percentage: { $multiply: [{ $divide: ['$count', totalUsers || 1] }, 100] } } }
+    ]);
+
+    const totalReports = await NoiseReport.countDocuments();
+    const periodReports = await NoiseReport.countDocuments({ createdAt: { $gte: dateRange.start, $lte: dateRange.end } });
+
+    const reportStatus = await NoiseReport.aggregate([
+      { $match: { createdAt: { $gte: dateRange.start, $lte: dateRange.end } } },
+      { $group: { _id: '$status', count: { $sum: 1 } } },
+      { $project: { status: '$_id', count: 1,
+        percentage: { $multiply: [{ $divide: ['$count', periodReports || 1] }, 100] },
+        color: { $switch: { branches: [
+          { case: { $eq: ['$_id', 'resolved'] }, then: '#4CAF50' },
+          { case: { $eq: ['$_id', 'monitoring'] }, then: '#2196F3' },
+          { case: { $eq: ['$_id', 'pending'] }, then: '#FF9800' },
+          { case: { $eq: ['$_id', 'action_required'] }, then: '#F44336' }
+        ], default: '#999999' } }
+      }}
+    ]);
+
+    const resolvedReports = (reportStatus.find(s => s.status === 'resolved') || {}).count || 0;
+
+    const noiseLevels = await NoiseReport.aggregate([
+      { $match: { createdAt: { $gte: dateRange.start, $lte: dateRange.end } } },
+      { $group: { _id: '$noiseLevel', count: { $sum: 1 } } },
+      { $project: { level: '$_id', count: 1,
+        percentage: { $multiply: [{ $divide: ['$count', periodReports || 1] }, 100] },
+        color: { $switch: { branches: [
+          { case: { $eq: ['$_id', 'green'] }, then: '#4CAF50' },
+          { case: { $eq: ['$_id', 'yellow'] }, then: '#FFC107' },
+          { case: { $eq: ['$_id', 'red'] }, then: '#F44336' },
+          { case: { $eq: ['$_id', 'critical'] }, then: '#9C27B0' }
+        ], default: '#999999' } }
+      }}
+    ]);
+
+    // Trend data
+    let userGrowth = [], userActivity = [], activityLabels = [], reportTrend = [], trendLabels = [];
+
+    if (period === 'daily') {
+      activityLabels = Array.from({ length: 24 }, (_, i) =>
+        i === 0 ? '12 AM' : i === 12 ? '12 PM' : i < 12 ? `${i} AM` : `${i - 12} PM`
+      );
+      userGrowth = Array(24).fill(0); userActivity = Array(24).fill(0); reportTrend = Array(24).fill(0); trendLabels = activityLabels;
+      const growthByHour = await User.aggregate([
+        { $match: { createdAt: { $gte: dateRange.start, $lte: dateRange.end } } },
+        { $group: { _id: { $hour: '$createdAt' }, count: { $sum: 1 } } }
+      ]);
+      growthByHour.forEach(item => { if (item._id < 24) userGrowth[item._id] = item.count; });
+      const activityByHour = await NoiseReport.aggregate([
+        { $match: { createdAt: { $gte: dateRange.start, $lte: dateRange.end } } },
+        { $group: { _id: { $hour: '$createdAt' }, count: { $sum: 1 } } }
+      ]);
+      activityByHour.forEach(item => { if (item._id < 24) { userActivity[item._id] = item.count; reportTrend[item._id] = item.count; } });
+    } else if (period === 'weekly') {
+      const days = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+      activityLabels = days; trendLabels = days;
+      userGrowth = Array(7).fill(0); userActivity = Array(7).fill(0); reportTrend = Array(7).fill(0);
+      for (let i = 0; i < 7; i++) {
+        const d = new Date(dateRange.start); d.setDate(dateRange.start.getDate() + i);
+        const nd = new Date(d); nd.setDate(d.getDate() + 1);
+        userGrowth[i] = await User.countDocuments({ createdAt: { $gte: d, $lt: nd } });
+        const rc = await NoiseReport.countDocuments({ createdAt: { $gte: d, $lt: nd } });
+        userActivity[i] = rc; reportTrend[i] = rc;
+      }
+    } else if (period === 'monthly' || period === 'custom') {
+      const daysInMonth = new Date(dateRange.end).getDate();
+      activityLabels = Array.from({ length: daysInMonth }, (_, i) => `${i + 1}`);
+      trendLabels = activityLabels;
+      userGrowth = Array(daysInMonth).fill(0); userActivity = Array(daysInMonth).fill(0); reportTrend = Array(daysInMonth).fill(0);
+      for (let i = 0; i < daysInMonth; i++) {
+        const d = new Date(dateRange.start); d.setDate(dateRange.start.getDate() + i);
+        const nd = new Date(d); nd.setDate(d.getDate() + 1);
+        userGrowth[i] = await User.countDocuments({ createdAt: { $gte: d, $lt: nd } });
+        const rc = await NoiseReport.countDocuments({ createdAt: { $gte: d, $lt: nd } });
+        userActivity[i] = rc; reportTrend[i] = rc;
+      }
+    } else if (period === 'yearly') {
+      const months = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+      activityLabels = months; trendLabels = months;
+      userGrowth = Array(12).fill(0); userActivity = Array(12).fill(0); reportTrend = Array(12).fill(0);
+      for (let i = 0; i < 12; i++) {
+        const som = new Date(dateRange.start.getFullYear(), i, 1);
+        const eom = new Date(dateRange.start.getFullYear(), i + 1, 0, 23, 59, 59, 999);
+        userGrowth[i] = await User.countDocuments({ createdAt: { $gte: som, $lte: eom } });
+        const rc = await NoiseReport.countDocuments({ createdAt: { $gte: som, $lte: eom } });
+        userActivity[i] = rc; reportTrend[i] = rc;
+      }
+    }
+
+    const noiseCategories = await NoiseReport.aggregate([
+      { $group: { _id: '$reason', count: { $sum: 1 } } },
+      { $sort: { count: -1 } }, { $limit: 8 }
+    ]);
+    const colorMap = { Music: '#DAA520', Vehicle: '#8B4513', Traffic: '#8B4513', Construction: '#B8860B', Shouting: '#8B7355', Party: '#CD853F', Animal: '#D2B48C', Industrial: '#654321', Machinery: '#A0522D' };
+    const formattedCategories = noiseCategories.map(cat => ({ name: cat._id, count: cat.count, color: colorMap[cat._id] || '#8B7355' }));
+
+    const oneDayAgo = new Date(Date.now() - 24 * 60 * 60 * 1000);
+    const recentReports = await NoiseReport.find({ createdAt: { $gte: oneDayAgo } }).sort({ createdAt: -1 }).limit(10).populate('userId', 'username email').lean();
+    const recentUsers = await User.find({ createdAt: { $gte: oneDayAgo } }).sort({ createdAt: -1 }).limit(5).lean();
+
+    const activities = [];
+    recentReports.forEach(report => {
+      activities.push({
+        id: report._id, type: 'report',
+        user: (report.userId && report.userId.username) || 'Anonymous User',
+        action: 'reported noise', reason: report.reason, noiseLevel: report.noiseLevel,
+        location: (report.location && report.location.address && report.location.address.city) || report.location_address_city || '',
+        topDetection: (report.aiSummary && report.aiSummary.topDetection) || report.reason,
+        averageDecibel: (report.aiSummary && report.aiSummary.averageDecibel) || report.ai_decibel || null,
+        estimatedDistance: (report.aiSummary && report.aiSummary.estimatedDistance) || report.ai_distance_meters || null,
+        distanceCategory: (report.aiSummary && report.aiSummary.distanceCategory) || report.ai_distance_category || null,
+        time: formatTimeAgo(report.createdAt), timestamp: report.createdAt
+      });
+    });
+    recentUsers.forEach(user => {
+      activities.push({ id: user._id, type: 'registration', user: user.username || 'New User', action: 'registered as new user', time: formatTimeAgo(user.createdAt), timestamp: user.createdAt });
+    });
+    activities.sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp));
+
+    res.json({
+      success: true,
+      period: period.charAt(0).toUpperCase() + period.slice(1),
+      dateRange: { start: dateRange.start, end: dateRange.end },
+      userStats: { totalUsers, activeUsers, newUsers, userByType: userByType.map(item => ({ type: item.type || 'user', count: item.count, percentage: Math.round(item.percentage) })), userGrowth, userActivity, activityLabels },
+      reportStats: { totalReports, periodReports, resolvedReports, noiseLevels: noiseLevels.map(item => ({ level: item.level, count: item.count, percentage: Math.round(item.percentage), color: item.color })), reportStatus: reportStatus.map(item => ({ status: item.status, count: item.count, percentage: Math.round(item.percentage), color: item.color })), reportTrend, trendLabels },
+      noiseCategories: formattedCategories,
+      recentActivity: activities.slice(0, 10)
+    });
+  } catch (error) {
+    console.error('❌ Error fetching dashboard data:', error);
+    res.status(500).json({ success: false, error: 'Internal server error', message: error.message });
+  }
+});
+
+// ========== USERS ==========
+router.get('/users', async (req, res) => {
+  try {
+    const { period = 'weekly' } = req.query;
+    const dateRange = getDateRange(period);
+    const totalUsers = await User.countDocuments();
+    const activeUsers = await NoiseReport.distinct('userId', { createdAt: { $gte: dateRange.start, $lte: dateRange.end } }).then(ids => ids.length);
+    const newUsers = await User.countDocuments({ createdAt: { $gte: dateRange.start, $lte: dateRange.end } });
+    const userByType = await User.aggregate([
+      { $group: { _id: '$userType', count: { $sum: 1 } } },
+      { $project: { type: '$_id', count: 1, percentage: { $multiply: [{ $divide: ['$count', totalUsers || 1] }, 100] } } }
+    ]);
+    res.json({ success: true, totalUsers, activeUsers, newUsers, userByType: userByType.map(item => ({ type: item.type || 'user', count: item.count, percentage: Math.round(item.percentage) })) });
+  } catch (error) { res.status(500).json({ success: false, error: error.message }); }
+});
+
+// ========== REPORTS ==========
+router.get('/reports', async (req, res) => {
+  try {
+    const { period = 'weekly', startDate, endDate } = req.query;
+    const dateRange = getDateRange(period, new Date(), startDate, endDate);
+    const totalReports = await NoiseReport.countDocuments();
+    const periodReports = await NoiseReport.countDocuments({ createdAt: { $gte: dateRange.start, $lte: dateRange.end } });
+    const noiseLevels = await NoiseReport.aggregate([
+      { $match: { createdAt: { $gte: dateRange.start, $lte: dateRange.end } } },
+      { $group: { _id: '$noiseLevel', count: { $sum: 1 } } },
+      { $project: { level: '$_id', count: 1, percentage: { $multiply: [{ $divide: ['$count', periodReports || 1] }, 100] },
+        color: { $switch: { branches: [{ case: { $eq: ['$_id', 'green'] }, then: '#4CAF50' }, { case: { $eq: ['$_id', 'yellow'] }, then: '#FFC107' }, { case: { $eq: ['$_id', 'red'] }, then: '#F44336' }, { case: { $eq: ['$_id', 'critical'] }, then: '#9C27B0' }], default: '#999999' } }
+      }}
+    ]);
+    const reportStatus = await NoiseReport.aggregate([
+      { $match: { createdAt: { $gte: dateRange.start, $lte: dateRange.end } } },
+      { $group: { _id: '$status', count: { $sum: 1 } } },
+      { $project: { status: '$_id', count: 1, percentage: { $multiply: [{ $divide: ['$count', periodReports || 1] }, 100] },
+        color: { $switch: { branches: [{ case: { $eq: ['$_id', 'resolved'] }, then: '#4CAF50' }, { case: { $eq: ['$_id', 'monitoring'] }, then: '#2196F3' }, { case: { $eq: ['$_id', 'pending'] }, then: '#FF9800' }, { case: { $eq: ['$_id', 'action_required'] }, then: '#F44336' }], default: '#999999' } }
+      }}
+    ]);
+    res.json({ success: true, totalReports, periodReports, noiseLevels: noiseLevels.map(i => ({ level: i.level, count: i.count, percentage: Math.round(i.percentage), color: i.color })), reportStatus: reportStatus.map(i => ({ status: i.status, count: i.count, percentage: Math.round(i.percentage), color: i.color })) });
+  } catch (error) { res.status(500).json({ success: false, error: error.message }); }
+});
+
+// ========== RECENT ACTIVITY ==========
+router.get('/recent-activity', async (req, res) => {
+  try {
+    const oneDayAgo = new Date(Date.now() - 24 * 60 * 60 * 1000);
+    const recentReports = await NoiseReport.find({ createdAt: { $gte: oneDayAgo } }).sort({ createdAt: -1 }).limit(8).populate('userId', 'username email').lean();
+    const recentUsers = await User.find({ createdAt: { $gte: oneDayAgo } }).sort({ createdAt: -1 }).limit(3).lean();
+    const activities = [];
+    recentReports.forEach(report => activities.push({ id: report._id, type: 'report', user: (report.userId && report.userId.username) || 'Anonymous User', action: 'reported noise', reason: report.reason, noiseLevel: report.noiseLevel, time: formatTimeAgo(report.createdAt), timestamp: report.createdAt }));
+    recentUsers.forEach(user => activities.push({ id: user._id, type: 'registration', user: user.username || 'New User', action: 'registered as new user', time: formatTimeAgo(user.createdAt), timestamp: user.createdAt }));
+    activities.sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp));
+    res.json(activities.slice(0, 10));
+  } catch (error) { res.status(500).json({ error: error.message }); }
+});
+
+// ========== NOISE CATEGORIES ==========
+router.get('/noise-categories', async (req, res) => {
+  try {
+    const categories = await NoiseReport.aggregate([{ $group: { _id: '$reason', count: { $sum: 1 } } }, { $sort: { count: -1 } }, { $limit: 8 }]);
+    const colorMap = { Music: '#DAA520', Vehicle: '#8B4513', Traffic: '#8B4513', Construction: '#B8860B', Shouting: '#8B7355', Party: '#CD853F', Animal: '#D2B48C', Industrial: '#654321', Machinery: '#A0522D' };
+    res.json(categories.map(cat => ({ name: cat._id, count: cat.count, color: colorMap[cat._id] || '#8B7355' })));
+  } catch (error) { res.status(500).json({ error: error.message }); }
+});
+
+// ========== AI SUMMARY ==========
+router.get('/ai-summary', async (req, res) => {
+  try {
+    const { period = 'weekly' } = req.query;
+    const dateRange = getDateRange(period);
+    const aiStats = await NoiseReport.aggregate([
+      { $match: { createdAt: { $gte: dateRange.start, $lte: dateRange.end }, 'aiSummary.filesAnalyzed': { $gt: 0 } } },
+      { $group: { _id: null, totalAiReports: { $sum: 1 }, avgDecibel: { $avg: '$aiSummary.averageDecibel' }, maxDecibel: { $max: '$aiSummary.maxDecibel' }, avgDistance: { $avg: '$aiSummary.estimatedDistance' }, totalReportable: { $sum: '$aiSummary.reportableCount' }, totalSevere: { $sum: '$aiSummary.severeCount' }, totalDetections: { $sum: '$aiSummary.totalDetections' } } },
+      { $project: { _id: 0, totalAiReports: 1, avgDecibel: { $round: ['$avgDecibel', 1] }, maxDecibel: 1, avgDistance: { $round: ['$avgDistance', 1] }, totalReportable: 1, totalSevere: 1, totalDetections: 1 } }
+    ]);
+    const topDetections = await NoiseReport.aggregate([
+      { $match: { createdAt: { $gte: dateRange.start, $lte: dateRange.end }, 'aiSummary.topDetection': { $exists: true, $ne: null } } },
+      { $group: { _id: '$aiSummary.topDetection', count: { $sum: 1 } } }, { $sort: { count: -1 } }, { $limit: 8 },
+      { $project: { _id: 0, detection: '$_id', count: 1 } }
+    ]);
+    const distanceDistribution = await NoiseReport.aggregate([
+      { $match: { createdAt: { $gte: dateRange.start, $lte: dateRange.end }, 'aiSummary.distanceCategory': { $exists: true, $ne: null } } },
+      { $group: { _id: '$aiSummary.distanceCategory', count: { $sum: 1 } } }, { $sort: { count: -1 } },
+      { $project: { _id: 0, category: '$_id', count: 1 } }
+    ]);
+    res.json({ success: true, period, summary: aiStats[0] || { totalAiReports: 0 }, topDetections, distanceDistribution });
+  } catch (error) { res.status(500).json({ success: false, error: error.message }); }
+});
+
+// ========== DISTANCE ==========
+router.get('/distance', async (req, res) => {
+  try {
+    const { period = 'weekly' } = req.query;
+    const dateRange = getDateRange(period);
+    const distanceStats = await NoiseReport.aggregate([
+      { $match: { createdAt: { $gte: dateRange.start, $lte: dateRange.end }, 'aiSummary.estimatedDistance': { $exists: true, $ne: null } } },
+      { $group: { _id: null, avgDistance: { $avg: '$aiSummary.estimatedDistance' }, minDistance: { $min: '$aiSummary.estimatedDistance' }, maxDistance: { $max: '$aiSummary.estimatedDistance' }, count: { $sum: 1 } } },
+      { $project: { _id: 0, avgDistance: { $round: ['$avgDistance', 1] }, minDistance: 1, maxDistance: 1, count: 1 } }
+    ]);
+    const byCategory = await NoiseReport.aggregate([
+      { $match: { createdAt: { $gte: dateRange.start, $lte: dateRange.end }, 'aiSummary.distanceCategory': { $exists: true, $ne: null } } },
+      { $group: { _id: '$aiSummary.distanceCategory', count: { $sum: 1 }, avgDecibel: { $avg: '$aiSummary.averageDecibel' } } }, { $sort: { count: -1 } },
+      { $project: { _id: 0, category: '$_id', count: 1, avgDecibel: { $round: ['$avgDecibel', 1] } } }
+    ]);
+    res.json({ success: true, period, stats: distanceStats[0] || { count: 0 }, byCategory });
+  } catch (error) { res.status(500).json({ success: false, error: error.message }); }
+});
+
+// ========== SEVERITY ==========
+router.get('/severity', async (req, res) => {
+  try {
+    const { period = 'weekly' } = req.query;
+    const dateRange = getDateRange(period);
+    const severityStats = await NoiseReport.aggregate([
+      { $match: { createdAt: { $gte: dateRange.start, $lte: dateRange.end }, aiResults: { $exists: true, $ne: [] } } },
+      { $unwind: '$aiResults' }, { $match: { 'aiResults.severity_name': { $exists: true } } },
+      { $group: { _id: '$aiResults.severity_name', count: { $sum: 1 } } }, { $sort: { count: -1 } },
+      { $project: { _id: 0, severity: '$_id', count: 1 } }
+    ]);
+    const reportableCount = await NoiseReport.countDocuments({ createdAt: { $gte: dateRange.start, $lte: dateRange.end }, 'aiSummary.reportableCount': { $gt: 0 } });
+    res.json({ success: true, period, severityDistribution: severityStats, reportableReports: reportableCount });
+  } catch (error) { res.status(500).json({ success: false, error: error.message }); }
+});
+
+// ========== HEALTH ==========
+router.get('/health', (req, res) => {
+  res.json({ status: 'OK', timestamp: new Date().toISOString(), message: 'Analytics API is running' });
+});
+
+module.exports = router;

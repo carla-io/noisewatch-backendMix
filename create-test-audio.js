@@ -1,0 +1,29 @@
+﻿const fs = require('fs');
+
+// Create a minimal WAV file (1 second, 44.1kHz, mono, 16-bit)
+const wavHeader = Buffer.from([
+    // RIFF header
+    0x52, 0x49, 0x46, 0x46, // "RIFF"
+    0x2C, 0x00, 0x00, 0x00, // File size - 44 bytes
+    0x57, 0x41, 0x56, 0x45, // "WAVE"
+    
+    // fmt chunk
+    0x66, 0x6D, 0x74, 0x20, // "fmt "
+    0x10, 0x00, 0x00, 0x00, // Chunk size: 16
+    0x01, 0x00,             // Audio format: PCM
+    0x01, 0x00,             // Channels: 1 (mono)
+    0x44, 0xAC, 0x00, 0x00, // Sample rate: 44100
+    0x88, 0x58, 0x01, 0x00, // Byte rate: 44100 * 2 = 88200
+    0x02, 0x00,             // Block align: 2
+    0x10, 0x00,             // Bits per sample: 16
+    
+    // data chunk
+    0x64, 0x61, 0x74, 0x61, // "data"
+    0x08, 0x00, 0x00, 0x00, // Data size: 8 bytes (4 samples)
+    
+    // Actual audio data (4 samples of silence)
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+]);
+
+fs.writeFileSync('test-audio.wav', wavHeader);
+console.log('✅ Created test-audio.wav (44 bytes)');
