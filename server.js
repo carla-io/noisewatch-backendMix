@@ -8,15 +8,48 @@ const multer = require('multer');
 
 const app = express();
 
-console.log('🔄 Connecting to MongoDB...');
-mongoose.connect(process.env.MONGO_URI, {
-    useNewUrlParser: true,
-    useUnifiedTopology: true,
-}).catch(error => console.log('⚠️ MongoDB warning:', error.message));
+// ================== MONGODB — lazy connect with ready-check ==================
+let mongoConnecting = false;
+
+const ensureMongoConnected = async () => {
+    if (mongoose.connection.readyState === 1) return; // already connected
+    if (mongoConnecting) {
+        // Wait up to 5s for an in-progress connection
+        for (let i = 0; i < 50; i++) {
+            await new Promise(r => setTimeout(r, 100));
+            if (mongoose.connection.readyState === 1) return;
+        }
+        return;
+    }
+    mongoConnecting = true;
+    try {
+        await mongoose.connect(process.env.MONGO_URI, {
+            useNewUrlParser: true,
+            useUnifiedTopology: true,
+            serverSelectionTimeoutMS: 5000,
+        });
+        console.log('✅ MongoDB Connected');
+    } catch (err) {
+        console.log('❌ MongoDB connection error:', err.message);
+    } finally {
+        mongoConnecting = false;
+    }
+};
+
+// Kick off connection immediately
+ensureMongoConnected();
 
 const db = mongoose.connection;
 db.on('error', (err) => console.log('❌ MongoDB error:', err.message));
 db.once('open', () => console.log('✅ MongoDB Connected'));
+
+// Middleware: ensure DB is connected before every request
+app.use(async (req, res, next) => {
+    if (mongoose.connection.readyState !== 1) {
+        await ensureMongoConnected();
+    }
+    next();
+});
 
 // ================== CORS ==================
 app.use(cors({

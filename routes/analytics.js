@@ -4,11 +4,22 @@ const User = require('../models/User');
 const NoiseReport = require('../models/Report');
 
 const getDateRange = (period, date = new Date(), startDate = null, endDate = null) => {
+  let start = new Date(date);
+  let end = new Date(date);
+
   if (period === 'custom' && startDate && endDate) {
-    return { start: new Date(startDate), end: new Date(endDate) };
+    const customStart = new Date(startDate);
+    const customEnd = new Date(endDate);
+    
+    if (!isNaN(customStart.getTime()) && !isNaN(customEnd.getTime())) {
+      return { start: customStart, end: customEnd };
+    }
   }
-  const start = new Date(date);
-  const end = new Date(date);
+
+  // Fallback to default date object if 'date' is invalid
+  if (isNaN(start.getTime())) start = new Date();
+  if (isNaN(end.getTime())) end = new Date();
+
   switch (period) {
     case 'daily':
       start.setHours(0, 0, 0, 0); end.setHours(23, 59, 59, 999); break;
@@ -24,8 +35,11 @@ const getDateRange = (period, date = new Date(), startDate = null, endDate = nul
     case 'yearly':
       start.setMonth(0, 1); start.setHours(0, 0, 0, 0);
       end.setMonth(11, 31); end.setHours(23, 59, 59, 999); break;
-    default:
-      start.setDate(start.getDate() - 7); start.setHours(0, 0, 0, 0); end.setHours(23, 59, 59, 999);
+    default: {
+      // Default to last 7 days
+      start.setDate(start.getDate() - 7); start.setHours(0, 0, 0, 0); 
+      end.setHours(23, 59, 59, 999);
+    }
   }
   return { start, end };
 };
@@ -102,53 +116,90 @@ router.get('/dashboard', async (req, res) => {
         i === 0 ? '12 AM' : i === 12 ? '12 PM' : i < 12 ? `${i} AM` : `${i - 12} PM`
       );
       userGrowth = Array(24).fill(0); userActivity = Array(24).fill(0); reportTrend = Array(24).fill(0); trendLabels = activityLabels;
-      const growthByHour = await User.aggregate([
-        { $match: { createdAt: { $gte: dateRange.start, $lte: dateRange.end } } },
-        { $group: { _id: { $hour: '$createdAt' }, count: { $sum: 1 } } }
+      
+      const [growthByHour, activityByHour] = await Promise.all([
+        User.aggregate([
+          { $match: { createdAt: { $gte: dateRange.start, $lte: dateRange.end } } },
+          { $group: { _id: { $hour: '$createdAt' }, count: { $sum: 1 } } }
+        ]),
+        NoiseReport.aggregate([
+          { $match: { createdAt: { $gte: dateRange.start, $lte: dateRange.end } } },
+          { $group: { _id: { $hour: '$createdAt' }, count: { $sum: 1 } } }
+        ])
       ]);
+
       growthByHour.forEach(item => { if (item._id < 24) userGrowth[item._id] = item.count; });
-      const activityByHour = await NoiseReport.aggregate([
-        { $match: { createdAt: { $gte: dateRange.start, $lte: dateRange.end } } },
-        { $group: { _id: { $hour: '$createdAt' }, count: { $sum: 1 } } }
-      ]);
       activityByHour.forEach(item => { if (item._id < 24) { userActivity[item._id] = item.count; reportTrend[item._id] = item.count; } });
-    } else if (period === 'weekly') {
-      const days = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
-      activityLabels = days; trendLabels = days;
-      userGrowth = Array(7).fill(0); userActivity = Array(7).fill(0); reportTrend = Array(7).fill(0);
-      for (let i = 0; i < 7; i++) {
-        const d = new Date(dateRange.start); d.setDate(dateRange.start.getDate() + i);
-        const nd = new Date(d); nd.setDate(d.getDate() + 1);
-        userGrowth[i] = await User.countDocuments({ createdAt: { $gte: d, $lt: nd } });
-        const rc = await NoiseReport.countDocuments({ createdAt: { $gte: d, $lt: nd } });
-        userActivity[i] = rc; reportTrend[i] = rc;
+      
+    } else if (period === 'weekly' || period === 'monthly' || period === 'custom') {
+      let daysCount = 7;
+      if (period !== 'weekly') {
+        const diffTime = Math.abs(dateRange.end - dateRange.start);
+        daysCount = Math.ceil(diffTime / (1000 * 60 * 60 * 24)) || 1;
+        if (daysCount > 31) daysCount = 31;
       }
-    } else if (period === 'monthly' || period === 'custom') {
-      const daysInMonth = new Date(dateRange.end).getDate();
-      activityLabels = Array.from({ length: daysInMonth }, (_, i) => `${i + 1}`);
+
+      activityLabels = Array.from({ length: daysCount }, (_, i) => {
+        const d = new Date(dateRange.start);
+        d.setDate(d.getDate() + i);
+        if (period === 'weekly') return d.toLocaleDateString('en-US', { weekday: 'short' });
+        if (period === 'custom') return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+        return `${i + 1}`;
+      });
       trendLabels = activityLabels;
-      userGrowth = Array(daysInMonth).fill(0); userActivity = Array(daysInMonth).fill(0); reportTrend = Array(daysInMonth).fill(0);
-      for (let i = 0; i < daysInMonth; i++) {
+      
+      userGrowth = Array(daysCount).fill(0); 
+      userActivity = Array(daysCount).fill(0); 
+      reportTrend = Array(daysCount).fill(0);
+
+      const [growthAgg, activityAgg] = await Promise.all([
+        User.aggregate([
+          { $match: { createdAt: { $gte: dateRange.start, $lte: dateRange.end } } },
+          { $group: { _id: { $dateToString: { format: "%Y-%m-%d", date: "$createdAt" } }, count: { $sum: 1 } } }
+        ]),
+        NoiseReport.aggregate([
+          { $match: { createdAt: { $gte: dateRange.start, $lte: dateRange.end } } },
+          { $group: { _id: { $dateToString: { format: "%Y-%m-%d", date: "$createdAt" } }, count: { $sum: 1 } } }
+        ])
+      ]);
+
+      const growthMap = Object.fromEntries(growthAgg.map(i => [i._id, i.count]));
+      const activityMap = Object.fromEntries(activityAgg.map(i => [i._id, i.count]));
+
+      for (let i = 0; i < daysCount; i++) {
         const d = new Date(dateRange.start); d.setDate(dateRange.start.getDate() + i);
-        const nd = new Date(d); nd.setDate(d.getDate() + 1);
-        userGrowth[i] = await User.countDocuments({ createdAt: { $gte: d, $lt: nd } });
-        const rc = await NoiseReport.countDocuments({ createdAt: { $gte: d, $lt: nd } });
-        userActivity[i] = rc; reportTrend[i] = rc;
+        const dateKey = d.toISOString().split('T')[0];
+        userGrowth[i] = growthMap[dateKey] || 0;
+        const count = activityMap[dateKey] || 0;
+        userActivity[i] = count; reportTrend[i] = count;
       }
+
     } else if (period === 'yearly') {
       const months = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
       activityLabels = months; trendLabels = months;
       userGrowth = Array(12).fill(0); userActivity = Array(12).fill(0); reportTrend = Array(12).fill(0);
-      for (let i = 0; i < 12; i++) {
-        const som = new Date(dateRange.start.getFullYear(), i, 1);
-        const eom = new Date(dateRange.start.getFullYear(), i + 1, 0, 23, 59, 59, 999);
-        userGrowth[i] = await User.countDocuments({ createdAt: { $gte: som, $lte: eom } });
-        const rc = await NoiseReport.countDocuments({ createdAt: { $gte: som, $lte: eom } });
-        userActivity[i] = rc; reportTrend[i] = rc;
-      }
+      
+      const currentYear = dateRange.start.getFullYear();
+      const som = new Date(currentYear, 0, 1);
+      const eom = new Date(currentYear, 11, 31, 23, 59, 59, 999);
+
+      const [growthAgg, activityAgg] = await Promise.all([
+        User.aggregate([
+          { $match: { createdAt: { $gte: som, $lte: eom } } },
+          { $group: { _id: { $month: "$createdAt" }, count: { $sum: 1 } } }
+        ]),
+        NoiseReport.aggregate([
+          { $match: { createdAt: { $gte: som, $lte: eom } } },
+          { $group: { _id: { $month: "$createdAt" }, count: { $sum: 1 } } }
+        ])
+      ]);
+
+      growthAgg.forEach(i => { if (i._id >= 1 && i._id <= 12) userGrowth[i._id - 1] = i.count; });
+      activityAgg.forEach(i => { if (i._id >= 1 && i._id <= 12) { userActivity[i._id - 1] = i.count; reportTrend[i._id - 1] = i.count; } });
     }
 
     const noiseCategories = await NoiseReport.aggregate([
+      { $match: { createdAt: { $gte: dateRange.start, $lte: dateRange.end } } },
       { $group: { _id: '$reason', count: { $sum: 1 } } },
       { $sort: { count: -1 } }, { $limit: 8 }
     ]);
