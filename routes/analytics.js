@@ -251,7 +251,13 @@ router.get('/recent-activity', async (req, res) => {
 // ========== NOISE CATEGORIES ==========
 router.get('/noise-categories', async (req, res) => {
   try {
-    const categories = await NoiseReport.aggregate([{ $group: { _id: '$reason', count: { $sum: 1 } } }, { $sort: { count: -1 } }, { $limit: 8 }]);
+    const { period = 'weekly', startDate, endDate } = req.query;
+    const dateRange = getDateRange(period, new Date(), startDate, endDate);
+    const categories = await NoiseReport.aggregate([
+      { $match: { createdAt: { $gte: dateRange.start, $lte: dateRange.end } } },
+      { $group: { _id: '$reason', count: { $sum: 1 } } },
+      { $sort: { count: -1 } }, { $limit: 8 }
+    ]);
     const colorMap = { Music: '#DAA520', Vehicle: '#8B4513', Traffic: '#8B4513', Construction: '#B8860B', Shouting: '#8B7355', Party: '#CD853F', Animal: '#D2B48C', Industrial: '#654321', Machinery: '#A0522D' };
     res.json(categories.map(cat => ({ name: cat._id, count: cat.count, color: colorMap[cat._id] || '#8B7355' })));
   } catch (error) { res.status(500).json({ error: error.message }); }
@@ -260,23 +266,61 @@ router.get('/noise-categories', async (req, res) => {
 // ========== AI SUMMARY ==========
 router.get('/ai-summary', async (req, res) => {
   try {
-    const { period = 'weekly' } = req.query;
-    const dateRange = getDateRange(period);
+    const { period = 'weekly', startDate, endDate } = req.query;
+    const dateRange = getDateRange(period, new Date(), startDate, endDate);
+
     const aiStats = await NoiseReport.aggregate([
       { $match: { createdAt: { $gte: dateRange.start, $lte: dateRange.end }, 'aiSummary.filesAnalyzed': { $gt: 0 } } },
       { $group: { _id: null, totalAiReports: { $sum: 1 }, avgDecibel: { $avg: '$aiSummary.averageDecibel' }, maxDecibel: { $max: '$aiSummary.maxDecibel' }, avgDistance: { $avg: '$aiSummary.estimatedDistance' }, totalReportable: { $sum: '$aiSummary.reportableCount' }, totalSevere: { $sum: '$aiSummary.severeCount' }, totalDetections: { $sum: '$aiSummary.totalDetections' } } },
       { $project: { _id: 0, totalAiReports: 1, avgDecibel: { $round: ['$avgDecibel', 1] }, maxDecibel: 1, avgDistance: { $round: ['$avgDistance', 1] }, totalReportable: 1, totalSevere: 1, totalDetections: 1 } }
     ]);
-    const topDetections = await NoiseReport.aggregate([
-      { $match: { createdAt: { $gte: dateRange.start, $lte: dateRange.end }, 'aiSummary.topDetection': { $exists: true, $ne: null } } },
-      { $group: { _id: '$aiSummary.topDetection', count: { $sum: 1 } } }, { $sort: { count: -1 } }, { $limit: 8 },
-      { $project: { _id: 0, detection: '$_id', count: 1 } }
-    ]);
+
+    // Count detections from aiResults array (most accurate — covers all files per report)
+    const detectionCounts = {};
+
+    const reportsWithAi = await NoiseReport.find({
+      createdAt: { $gte: dateRange.start, $lte: dateRange.end },
+      $or: [
+        { 'aiResults.0': { $exists: true } },
+        { 'aiSummary.topDetection': { $exists: true, $ne: null } },
+        { ai_detection_1_class: { $exists: true, $ne: null } }
+      ]
+    }).select('aiResults aiSummary ai_detection_1_class ai_detection_2_class ai_detection_3_class').lean();
+
+    reportsWithAi.forEach(report => {
+      // Primary: unwind all detections from aiResults
+      if (report.aiResults && report.aiResults.length > 0) {
+        report.aiResults.forEach(fileResult => {
+          if (fileResult.detections && fileResult.detections.length > 0) {
+            fileResult.detections.forEach(det => {
+              if (det.class) {
+                detectionCounts[det.class] = (detectionCounts[det.class] || 0) + 1;
+              }
+            });
+          }
+        });
+      } else if (report.aiSummary && report.aiSummary.topDetection) {
+        // Fallback: aiSummary.topDetection
+        detectionCounts[report.aiSummary.topDetection] = (detectionCounts[report.aiSummary.topDetection] || 0) + 1;
+      } else {
+        // Legacy fallback: flat ai_detection fields
+        if (report.ai_detection_1_class) detectionCounts[report.ai_detection_1_class] = (detectionCounts[report.ai_detection_1_class] || 0) + 1;
+        if (report.ai_detection_2_class) detectionCounts[report.ai_detection_2_class] = (detectionCounts[report.ai_detection_2_class] || 0) + 1;
+        if (report.ai_detection_3_class) detectionCounts[report.ai_detection_3_class] = (detectionCounts[report.ai_detection_3_class] || 0) + 1;
+      }
+    });
+
+    const topDetections = Object.entries(detectionCounts)
+      .map(([detection, count]) => ({ detection, count }))
+      .sort((a, b) => b.count - a.count)
+      .slice(0, 8);
+
     const distanceDistribution = await NoiseReport.aggregate([
       { $match: { createdAt: { $gte: dateRange.start, $lte: dateRange.end }, 'aiSummary.distanceCategory': { $exists: true, $ne: null } } },
       { $group: { _id: '$aiSummary.distanceCategory', count: { $sum: 1 } } }, { $sort: { count: -1 } },
       { $project: { _id: 0, category: '$_id', count: 1 } }
     ]);
+
     res.json({ success: true, period, summary: aiStats[0] || { totalAiReports: 0 }, topDetections, distanceDistribution });
   } catch (error) { res.status(500).json({ success: false, error: error.message }); }
 });
