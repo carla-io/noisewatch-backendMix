@@ -3,7 +3,6 @@ dotenv.config();
 
 const express = require('express');
 const mongoose = require('mongoose');
-const cors = require('cors');
 const multer = require('multer');
 
 const app = express();
@@ -43,6 +42,18 @@ const db = mongoose.connection;
 db.on('error', (err) => console.log('❌ MongoDB error:', err.message));
 db.once('open', () => console.log('✅ MongoDB Connected'));
 
+// ================== CORS — must be before everything ==================
+app.use((req, res, next) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    res.setHeader('Access-Control-Max-Age', '86400');
+    if (req.method === 'OPTIONS') {
+        return res.sendStatus(204);
+    }
+    next();
+});
+
 // Middleware: ensure DB is connected before every request
 app.use(async (req, res, next) => {
     if (mongoose.connection.readyState !== 1) {
@@ -50,15 +61,6 @@ app.use(async (req, res, next) => {
     }
     next();
 });
-
-// ================== CORS ==================
-app.use(cors({
-    origin: '*',
-    methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization'],
-    optionsSuccessStatus: 200
-}));
-app.options('*', cors()); // handle preflight for all routes
 
 // ================== BODY PARSING ==================
 app.use(express.json({ limit: '100mb' }));
