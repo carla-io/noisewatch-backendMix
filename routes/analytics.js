@@ -444,4 +444,117 @@ router.get('/health', (req, res) => {
   res.json({ status: 'OK', timestamp: new Date().toISOString(), message: 'Analytics API is running' });
 });
 
+// ========== TOP LOCATIONS (street-level) ==========
+router.get('/top-locations', async (req, res) => {
+  try {
+    const { period = 'weekly', startDate, endDate, limit = 5 } = req.query;
+    const dateRange = getDateRange(period, new Date(), startDate, endDate);
+
+    const reports = await NoiseReport.find(
+      { createdAt: { $gte: dateRange.start, $lte: dateRange.end } },
+      {
+        'location.address.street': 1,
+        'location.address.city': 1,
+        'location.address.district': 1,
+        'location.address.subregion': 1,
+        'location_address_street': 1,
+        'location_address_city': 1,
+        'noiseLevel': 1,
+      }
+    ).lean();
+
+    const counts = {};
+
+    reports.forEach(report => {
+      // Prefer nested location object, fall back to flat fields
+      const addr = report.location?.address || {};
+      const street   = addr.street   || report.location_address_street   || null;
+      const city     = addr.city     || report.location_address_city     || null;
+      const district = addr.district || addr.subregion                   || null;
+
+      let label = null;
+
+      if (street && city) {
+        label = `${street}, ${city}`;
+      } else if (street && district) {
+        label = `${street}, ${district}`;
+      } else if (street) {
+        label = street;
+      } else if (district && city) {
+        label = `${district}, ${city}`;
+      } else if (city) {
+        label = city;
+      }
+
+      if (label && label.trim()) {
+        const key = label.trim();
+        if (!counts[key]) counts[key] = { location: key, count: 0, noiseBreakdown: {} };
+        counts[key].count += 1;
+        const lvl = report.noiseLevel || 'unknown';
+        counts[key].noiseBreakdown[lvl] = (counts[key].noiseBreakdown[lvl] || 0) + 1;
+      }
+    });
+
+    const topLocations = Object.values(counts)
+      .sort((a, b) => b.count - a.count)
+      .slice(0, parseInt(limit))
+      .map((loc, i) => ({ rank: i + 1, ...loc }));
+
+    res.json({ success: true, period, topLocations, total: reports.length });
+  } catch (error) {
+    console.error('❌ Top locations error:', error);
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+
+router.post('/send-report-email', async (req, res) => {
+  try {
+    const { to, pdfBase64, periodTitle, summary } = req.body;
+
+    if (!to || !pdfBase64) {
+      return res.status(400).json({ success: false, error: 'Recipient email and PDF data are required.' });
+    }
+
+    const nodemailer = require('nodemailer');
+
+    const transporter = nodemailer.createTransport({
+      service: 'gmail',
+      auth: {
+        user: process.env.GMAIL_USER?.trim(),
+        pass: process.env.GMAIL_APP_PASS?.trim(),
+      },
+    });
+
+    const pdfBuffer = Buffer.from(pdfBase64, 'base64');
+    const filename  = `NoiseWatch_Analytics_${(periodTitle || 'Report').replace(/\s+/g, '_')}_${new Date().toISOString().slice(0, 10)}.pdf`;
+
+    const summaryLines = summary
+      ? Object.entries(summary).map(([k, v]) => `  ${k}: ${v}`).join('\n')
+      : '';
+
+    await transporter.sendMail({
+      from: `"NoiseWatch Admin" <${process.env.GMAIL_USER?.trim()}>`,
+      to,
+      subject: `NoiseWatch Analytics Report — ${periodTitle || 'Report'}`,
+      text:
+        `Hello,\n\nPlease find attached the NoiseWatch Analytics Report for the ${periodTitle || ''} period.\n\n` +
+        (summaryLines ? `Report Summary:\n${summaryLines}\n\n` : '') +
+        `Generated: ${new Date().toLocaleString()}\n\nNoiseWatch Admin System`,
+      attachments: [
+        {
+          filename,
+          content: pdfBuffer,
+          contentType: 'application/pdf',
+        },
+      ],
+    });
+
+    res.json({ success: true, message: `Report sent to ${to}` });
+  } catch (err) {
+    console.error('❌ Email send error:', err.message);
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
 module.exports = router;
