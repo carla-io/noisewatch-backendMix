@@ -367,8 +367,36 @@ router.get('/ai-summary', async (req, res) => {
       .slice(0, 8);
 
     const distanceDistribution = await NoiseReport.aggregate([
-      { $match: { createdAt: { $gte: dateRange.start, $lte: dateRange.end }, 'aiSummary.distanceCategory': { $exists: true, $ne: null } } },
-      { $group: { _id: '$aiSummary.distanceCategory', count: { $sum: 1 } } }, { $sort: { count: -1 } },
+      {
+        $match: {
+          createdAt: { $gte: dateRange.start, $lte: dateRange.end },
+          $or: [
+            { 'aiSummary.distanceCategory': { $exists: true, $ne: null } },
+            { 'aiResults.distance.category': { $exists: true, $ne: null } },
+            { ai_distance_category: { $exists: true, $ne: null } }
+          ]
+        }
+      },
+      {
+        $addFields: {
+          resolvedDistanceCategory: {
+            $cond: [
+              { $and: [{ $ifNull: ['$aiSummary.distanceCategory', false] }, { $ne: ['$aiSummary.distanceCategory', null] }] },
+              '$aiSummary.distanceCategory',
+              {
+                $cond: [
+                  { $and: [{ $ifNull: ['$ai_distance_category', false] }, { $ne: ['$ai_distance_category', null] }] },
+                  '$ai_distance_category',
+                  { $arrayElemAt: ['$aiResults.distance.category', 0] }
+                ]
+              }
+            ]
+          }
+        }
+      },
+      { $match: { resolvedDistanceCategory: { $ne: null } } },
+      { $group: { _id: '$resolvedDistanceCategory', count: { $sum: 1 } } },
+      { $sort: { count: -1 } },
       { $project: { _id: 0, category: '$_id', count: 1 } }
     ]);
 
