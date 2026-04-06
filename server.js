@@ -54,9 +54,11 @@ app.use(async (req, res, next) => {
 // ================== CORS ==================
 app.use(cors({
     origin: '*',
-    methods: ['GET', 'POST', 'PUT', 'DELETE'],
-    allowedHeaders: ['Content-Type', 'Authorization']
+    methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Authorization'],
+    optionsSuccessStatus: 200
 }));
+app.options('*', cors()); // handle preflight for all routes
 
 // ================== BODY PARSING ==================
 app.use(express.json({ limit: '100mb' }));
