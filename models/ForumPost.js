@@ -14,6 +14,11 @@ const ForumPostSchema = new mongoose.Schema({
   publicId:  { type: String, default: null },
   likes:     [{ type: mongoose.Schema.Types.ObjectId, ref: 'User' }],
   comments:  [CommentSchema],
+  // Moderation
+  isDeleted:     { type: Boolean, default: false },
+  deletedReason: { type: String, default: null },
+  deletedBy:     { type: String, enum: ['user', 'admin'], default: null },
+  deletedAt:     { type: Date, default: null },
 }, { timestamps: true });
 
 module.exports = mongoose.model('ForumPost', ForumPostSchema);
