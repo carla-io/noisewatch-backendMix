@@ -5,7 +5,8 @@ const multer = require('multer');
 const { v2: cloudinary } = require('cloudinary');
 const { CloudinaryStorage } = require('multer-storage-cloudinary');
 const ForumPost = require('../models/ForumPost');
-const { containsBadWord, censorText } = require('../utils/badWords');
+const ForumNotification = require('../models/ForumNotification');
+const { containsBadWord } = require('../utils/badWords');
 
 cloudinary.config({
   cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
@@ -22,7 +23,7 @@ const storage = new CloudinaryStorage({
   }),
 });
 
-const upload = multer({ storage, limits: { fileSize: 50 * 1024 * 1024 } }); // 50MB
+const upload = multer({ storage, limits: { fileSize: 50 * 1024 * 1024 } });
 
 // ── Auth middleware ────────────────────────────────────────────────────────────
 function auth(req, res, next) {
@@ -36,7 +37,16 @@ function auth(req, res, next) {
   }
 }
 
-// ── Helper: populate post ─────────────────────────────────────────────────────
+function adminAuth(req, res, next) {
+  auth(req, res, () => {
+    const role = req.user.userType || req.user.role || '';
+    if (!['admin', 'administrator'].includes(role.toLowerCase())) {
+      return res.status(403).json({ error: 'Admin access required' });
+    }
+    next();
+  });
+}
+
 function populatePost(query) {
   return query
     .populate('userId', 'username profilePhoto')
@@ -51,17 +61,15 @@ router.get('/posts', auth, async (req, res) => {
     const skip  = (page - 1) * limit;
 
     const [posts, total] = await Promise.all([
-      populatePost(
-        ForumPost.find().sort({ createdAt: -1 }).skip(skip).limit(limit)
-      ),
+      populatePost(ForumPost.find().sort({ createdAt: -1 }).skip(skip).limit(limit)),
       ForumPost.countDocuments(),
     ]);
 
     const userId = req.user.id || req.user._id;
     const enriched = posts.map(p => ({
       ...p.toObject(),
-      likeCount:   p.likes.length,
-      likedByMe:   p.likes.map(String).includes(String(userId)),
+      likeCount:    p.likes.length,
+      likedByMe:    p.likes.map(String).includes(String(userId)),
       commentCount: p.comments.length,
     }));
 
@@ -75,24 +83,18 @@ router.get('/posts', auth, async (req, res) => {
 router.post('/posts', auth, upload.single('media'), async (req, res) => {
   try {
     const userId = req.user.id || req.user._id;
-    let { text } = req.body;
+    const { text } = req.body;
 
-    // Bad word check on text
     if (text && containsBadWord(text)) {
-      // Delete uploaded file if any
       if (req.file?.filename) await cloudinary.uploader.destroy(req.file.filename);
       return res.status(400).json({ error: 'Your post contains inappropriate language. Please revise it.' });
     }
 
-    // Must have text or media
     if (!text?.trim() && !req.file) {
       return res.status(400).json({ error: 'Post must have text or media.' });
     }
 
-    let mediaUrl  = null;
-    let mediaType = null;
-    let publicId  = null;
-
+    let mediaUrl = null, mediaType = null, publicId = null;
     if (req.file) {
       mediaUrl  = req.file.path;
       publicId  = req.file.filename;
@@ -101,23 +103,29 @@ router.post('/posts', auth, upload.single('media'), async (req, res) => {
 
     const post = await ForumPost.create({ userId, text: text?.trim() || '', mediaUrl, mediaType, publicId });
     const populated = await populatePost(ForumPost.findById(post._id));
-
     res.status(201).json({ success: true, post: populated });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
 });
 
-// ── DELETE post ───────────────────────────────────────────────────────────────
+// ── DELETE post (owner or admin) ──────────────────────────────────────────────
 router.delete('/posts/:id', auth, async (req, res) => {
   try {
     const userId = req.user.id || req.user._id;
+    const role   = req.user.userType || req.user.role || '';
+    const isAdmin = ['admin', 'administrator'].includes(role.toLowerCase());
+
     const post = await ForumPost.findById(req.params.id);
     if (!post) return res.status(404).json({ error: 'Post not found' });
-    if (String(post.userId) !== String(userId)) return res.status(403).json({ error: 'Not your post' });
+    if (!isAdmin && String(post.userId) !== String(userId)) {
+      return res.status(403).json({ error: 'Not your post' });
+    }
 
     if (post.publicId) await cloudinary.uploader.destroy(post.publicId, { resource_type: 'auto' });
     await post.deleteOne();
+    // Clean up notifications for this post
+    await ForumNotification.deleteMany({ postId: req.params.id });
 
     res.json({ success: true });
   } catch (err) {
@@ -133,10 +141,22 @@ router.post('/posts/:id/like', auth, async (req, res) => {
     if (!post) return res.status(404).json({ error: 'Post not found' });
 
     const liked = post.likes.map(String).includes(String(userId));
-    if (liked) post.likes.pull(userId);
-    else        post.likes.push(userId);
+    if (liked) {
+      post.likes.pull(userId);
+    } else {
+      post.likes.push(userId);
+      // Notify post owner (not self-like)
+      if (String(post.userId) !== String(userId)) {
+        await ForumNotification.create({
+          recipientId: post.userId,
+          senderId:    userId,
+          postId:      post._id,
+          type:        'like',
+          message:     'liked your post',
+        });
+      }
+    }
     await post.save();
-
     res.json({ success: true, likeCount: post.likes.length, likedByMe: !liked });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -147,11 +167,9 @@ router.post('/posts/:id/like', auth, async (req, res) => {
 router.post('/posts/:id/comments', auth, async (req, res) => {
   try {
     const userId = req.user.id || req.user._id;
-    let { text } = req.body;
+    const { text } = req.body;
 
     if (!text?.trim()) return res.status(400).json({ error: 'Comment cannot be empty.' });
-
-    // Bad word check
     if (containsBadWord(text)) {
       return res.status(400).json({ error: 'Your comment contains inappropriate language. Please revise it.' });
     }
@@ -162,6 +180,17 @@ router.post('/posts/:id/comments', auth, async (req, res) => {
     post.comments.push({ userId, text: text.trim() });
     await post.save();
 
+    // Notify post owner (not self-comment)
+    if (String(post.userId) !== String(userId)) {
+      await ForumNotification.create({
+        recipientId: post.userId,
+        senderId:    userId,
+        postId:      post._id,
+        type:        'comment',
+        message:     `commented: "${text.trim().slice(0, 50)}${text.length > 50 ? '...' : ''}"`,
+      });
+    }
+
     const updated = await populatePost(ForumPost.findById(post._id));
     res.json({ success: true, comments: updated.comments });
   } catch (err) {
@@ -169,24 +198,226 @@ router.post('/posts/:id/comments', auth, async (req, res) => {
   }
 });
 
-// ── DELETE comment ────────────────────────────────────────────────────────────
+// ── DELETE comment (owner or admin) ──────────────────────────────────────────
 router.delete('/posts/:id/comments/:commentId', auth, async (req, res) => {
   try {
-    const userId = req.user.id || req.user._id;
+    const userId  = req.user.id || req.user._id;
+    const role    = req.user.userType || req.user.role || '';
+    const isAdmin = ['admin', 'administrator'].includes(role.toLowerCase());
+
     const post = await ForumPost.findById(req.params.id);
     if (!post) return res.status(404).json({ error: 'Post not found' });
 
     const comment = post.comments.id(req.params.commentId);
     if (!comment) return res.status(404).json({ error: 'Comment not found' });
-    if (String(comment.userId) !== String(userId)) return res.status(403).json({ error: 'Not your comment' });
+    if (!isAdmin && String(comment.userId) !== String(userId)) {
+      return res.status(403).json({ error: 'Not your comment' });
+    }
 
     comment.deleteOne();
     await post.save();
-
     res.json({ success: true });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
 });
 
+// ── GET user forum notifications ──────────────────────────────────────────────
+router.get('/notifications', auth, async (req, res) => {
+  try {
+    const recipientId = req.user.id || req.user._id;
+    const notifs = await ForumNotification.find({ recipientId })
+      .sort({ createdAt: -1 })
+      .limit(30)
+      .populate('senderId', 'username profilePhoto')
+      .populate('postId', 'text mediaType')
+      .lean();
+
+    const unreadCount = await ForumNotification.countDocuments({ recipientId, read: false });
+    res.json({ success: true, notifications: notifs, unreadCount });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ── MARK notifications as read ────────────────────────────────────────────────
+router.put('/notifications/read', auth, async (req, res) => {
+  try {
+    const recipientId = req.user.id || req.user._id;
+    await ForumNotification.updateMany({ recipientId, read: false }, { read: true });
+    res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ══════════════════════════════════════════════════════════════════════════════
+// ADMIN ROUTES
+// ══════════════════════════════════════════════════════════════════════════════
+
+// ── GET all posts for admin (with full details) ───────────────────────────────
+router.get('/admin/posts', adminAuth, async (req, res) => {
+  try {
+    const page  = parseInt(req.query.page)  || 1;
+    const limit = parseInt(req.query.limit) || 20;
+    const skip  = (page - 1) * limit;
+    const search = req.query.search || '';
+
+    const query = search
+      ? { text: { $regex: search, $options: 'i' } }
+      : {};
+
+    const [posts, total] = await Promise.all([
+      populatePost(ForumPost.find(query).sort({ createdAt: -1 }).skip(skip).limit(limit)),
+      ForumPost.countDocuments(query),
+    ]);
+
+    const enriched = posts.map(p => ({
+      ...p.toObject(),
+      likeCount:    p.likes.length,
+      commentCount: p.comments.length,
+    }));
+
+    res.json({ success: true, posts: enriched, total, page, pages: Math.ceil(total / limit) });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ── Admin delete post ─────────────────────────────────────────────────────────
+router.delete('/admin/posts/:id', adminAuth, async (req, res) => {
+  try {
+    const post = await ForumPost.findById(req.params.id);
+    if (!post) return res.status(404).json({ error: 'Post not found' });
+    if (post.publicId) await cloudinary.uploader.destroy(post.publicId, { resource_type: 'auto' });
+    await post.deleteOne();
+    await ForumNotification.deleteMany({ postId: req.params.id });
+    res.json({ success: true, message: 'Post deleted by admin' });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ── Admin delete comment ──────────────────────────────────────────────────────
+router.delete('/admin/posts/:id/comments/:commentId', adminAuth, async (req, res) => {
+  try {
+    const post = await ForumPost.findById(req.params.id);
+    if (!post) return res.status(404).json({ error: 'Post not found' });
+    const comment = post.comments.id(req.params.commentId);
+    if (!comment) return res.status(404).json({ error: 'Comment not found' });
+    comment.deleteOne();
+    await post.save();
+    res.json({ success: true, message: 'Comment deleted by admin' });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ── Admin stats ───────────────────────────────────────────────────────────────
+router.get('/admin/stats', adminAuth, async (req, res) => {
+  try {
+    const [totalPosts, totalComments, totalLikes] = await Promise.all([
+      ForumPost.countDocuments(),
+      ForumPost.aggregate([{ $project: { count: { $size: '$comments' } } }, { $group: { _id: null, total: { $sum: '$count' } } }]),
+      ForumPost.aggregate([{ $project: { count: { $size: '$likes' } } }, { $group: { _id: null, total: { $sum: '$count' } } }]),
+    ]);
+    res.json({
+      success: true,
+      totalPosts,
+      totalComments: totalComments[0]?.total || 0,
+      totalLikes:    totalLikes[0]?.total    || 0,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 module.exports = router;
+
+// ══════════════════════════════════════════════════════════════════════════════
+// ADMIN ROUTES
+// ══════════════════════════════════════════════════════════════════════════════
+
+// ── Admin auth middleware ─────────────────────────────────────────────────────
+function adminAuth(req, res, next) {
+  const token = req.headers.authorization?.split(' ')[1];
+  if (!token) return res.status(401).json({ error: 'Unauthorized' });
+  try {
+    const decoded = jwt.verify(token, process.env.JWT_SECRET);
+    if (!['admin', 'administrator'].includes(decoded.userType?.toLowerCase())) {
+      return res.status(403).json({ error: 'Admin access required' });
+    }
+    req.user = decoded;
+    next();
+  } catch {
+    return res.status(401).json({ error: 'Invalid token' });
+  }
+}
+
+// ── GET all posts for admin (with search + pagination) ────────────────────────
+router.get('/admin/posts', adminAuth, async (req, res) => {
+  try {
+    const page   = parseInt(req.query.page)  || 1;
+    const limit  = parseInt(req.query.limit) || 15;
+    const search = req.query.search?.trim()  || '';
+    const skip   = (page - 1) * limit;
+
+    const query = search ? { text: { $regex: search, $options: 'i' } } : {};
+
+    const [posts, total] = await Promise.all([
+      populatePost(ForumPost.find(query).sort({ createdAt: -1 }).skip(skip).limit(limit)),
+      ForumPost.countDocuments(query),
+    ]);
+
+    const enriched = posts.map(p => ({
+      ...p.toObject(),
+      likeCount:    p.likes.length,
+      commentCount: p.comments.length,
+    }));
+
+    res.json({ success: true, posts: enriched, total, page, pages: Math.ceil(total / limit) });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ── GET forum stats for admin ─────────────────────────────────────────────────
+router.get('/admin/stats', adminAuth, async (req, res) => {
+  try {
+    const posts = await ForumPost.find().lean();
+    const totalPosts    = posts.length;
+    const totalComments = posts.reduce((sum, p) => sum + p.comments.length, 0);
+    const totalLikes    = posts.reduce((sum, p) => sum + p.likes.length, 0);
+    res.json({ success: true, totalPosts, totalComments, totalLikes });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ── DELETE any post (admin) ───────────────────────────────────────────────────
+router.delete('/admin/posts/:id', adminAuth, async (req, res) => {
+  try {
+    const post = await ForumPost.findById(req.params.id);
+    if (!post) return res.status(404).json({ error: 'Post not found' });
+    if (post.publicId) await cloudinary.uploader.destroy(post.publicId, { resource_type: 'auto' });
+    await post.deleteOne();
+    res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ── DELETE any comment (admin) ────────────────────────────────────────────────
+router.delete('/admin/posts/:id/comments/:commentId', adminAuth, async (req, res) => {
+  try {
+    const post = await ForumPost.findById(req.params.id);
+    if (!post) return res.status(404).json({ error: 'Post not found' });
+    const comment = post.comments.id(req.params.commentId);
+    if (!comment) return res.status(404).json({ error: 'Comment not found' });
+    comment.deleteOne();
+    await post.save();
+    res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
