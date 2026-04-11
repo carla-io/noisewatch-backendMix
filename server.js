@@ -136,6 +136,11 @@ try {
 } catch (err) { console.log('❌ Notification routes failed:', err.message); }
 
 try {
+    app.use('/chatbot', require('./routes/chatbot'));
+    console.log('✅ Chatbot routes loaded at /chatbot');
+} catch (err) { console.log('❌ Chatbot routes failed:', err.message); }
+
+try {
     app.use('/api/ai', require('./routes/aiRoutes'));
     console.log('✅ AI routes loaded at /api/ai');
 } catch (err) {
