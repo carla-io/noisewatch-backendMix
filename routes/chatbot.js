@@ -1,5 +1,7 @@
 const express = require('express');
 const router = express.Router();
+const jwt = require('jsonwebtoken');
+const ChatHistory = require('../models/ChatHistory');
 
 // ── System prompt focused on noise disturbance topics ──────────────────────
 const SYSTEM_PROMPT = `You are Decibel AI, a helpful assistant for the NOISEWATCH app — a noise disturbance monitoring and reporting platform.
@@ -130,41 +132,97 @@ async function callOpenRouter(message, history = []) {
   return data.choices?.[0]?.message?.content || 'No response from OpenRouter.';
 }
 
+// ── Auth middleware ───────────────────────────────────────────────────────────
+function authMiddleware(req, res, next) {
+  const token = req.headers.authorization?.split(' ')[1];
+  if (!token) return res.status(401).json({ error: 'No token provided' });
+  try {
+    req.user = jwt.verify(token, process.env.JWT_SECRET);
+    next();
+  } catch {
+    return res.status(401).json({ error: 'Invalid token' });
+  }
+}
+
 // ── Main chat endpoint with fallback chain ──────────────────────────────────
-router.post('/chat', async (req, res) => {
-  const { message, history = [] } = req.body;
+router.post('/chat', authMiddleware, async (req, res) => {
+  const { message } = req.body;
+  const userId = req.user.id || req.user._id;
 
   if (!message || !message.trim()) {
     return res.status(400).json({ success: false, error: 'Message is required' });
   }
 
+  // Load this user's chat history from DB
+  let chatDoc = await ChatHistory.findOne({ userId });
+  if (!chatDoc) {
+    chatDoc = new ChatHistory({ userId, messages: [] });
+  }
+
+  // Build history array for AI context (last 20 messages to avoid token limits)
+  const history = chatDoc.messages.slice(-20).map(m => ({
+    role: m.role,
+    content: m.content,
+  }));
+
   const providers = [
-    { name: 'Gemini', fn: () => callGemini(message, history) },
-    { name: 'Groq',   fn: () => callGroq(message, history)   },
-    { name: 'OpenRouter', fn: () => callOpenRouter(message, history) },
+    { name: 'Gemini',      fn: () => callGemini(message, history)      },
+    { name: 'Groq',        fn: () => callGroq(message, history)        },
+    { name: 'OpenRouter',  fn: () => callOpenRouter(message, history)  },
   ];
 
+  let reply = null;
+  let providerUsed = 'fallback';
   let lastError = null;
 
   for (const provider of providers) {
     try {
       console.log(`🤖 Trying ${provider.name}...`);
-      const reply = await provider.fn();
+      reply = await provider.fn();
+      providerUsed = provider.name;
       console.log(`✅ ${provider.name} responded`);
-      return res.json({ success: true, reply, provider: provider.name });
+      break;
     } catch (err) {
       console.warn(`⚠️ ${provider.name} failed: ${err.message}`);
       lastError = err;
     }
   }
 
-  // All providers failed — return a static fallback
-  console.error('❌ All AI providers failed:', lastError?.message);
-  return res.json({
-    success: true,
-    reply: "I'm having trouble connecting right now. For noise complaints, you can record the disturbance using the Record button and submit a report. For emergencies, contact your local barangay or call 911.",
-    provider: 'fallback'
-  });
+  if (!reply) {
+    reply = "I'm having trouble connecting right now. For noise complaints, you can record the disturbance using the Record button and submit a report. For emergencies, contact your local barangay or call 911.";
+  }
+
+  // Save both user message and AI reply to this user's history
+  chatDoc.messages.push({ role: 'user',      content: message });
+  chatDoc.messages.push({ role: 'assistant', content: reply   });
+
+  // Keep only last 100 messages per user to avoid DB bloat
+  if (chatDoc.messages.length > 100) {
+    chatDoc.messages = chatDoc.messages.slice(-100);
+  }
+
+  await chatDoc.save();
+
+  return res.json({ success: true, reply, provider: providerUsed });
+});
+
+// ── GET chat history for current user ────────────────────────────────────────
+router.get('/history', authMiddleware, async (req, res) => {
+  const userId = req.user.id || req.user._id;
+  const chatDoc = await ChatHistory.findOne({ userId });
+  const messages = chatDoc ? chatDoc.messages.map(m => ({
+    id:      m._id.toString(),
+    role:    m.role,
+    content: m.content,
+  })) : [];
+  res.json({ success: true, messages });
+});
+
+// ── CLEAR chat history for current user ──────────────────────────────────────
+router.delete('/history', authMiddleware, async (req, res) => {
+  const userId = req.user.id || req.user._id;
+  await ChatHistory.findOneAndUpdate({ userId }, { messages: [] }, { upsert: true });
+  res.json({ success: true, message: 'Chat history cleared' });
 });
 
 // ── Health check ─────────────────────────────────────────────────────────────

@@ -136,9 +136,19 @@ try {
 } catch (err) { console.log('❌ Notification routes failed:', err.message); }
 
 try {
+    app.use('/forum', require('./routes/forum'));
+    console.log('✅ Forum routes loaded at /forum');
+} catch (err) { console.log('❌ Forum routes failed:', err.message); }
+
+try {
     app.use('/chatbot', require('./routes/chatbot'));
     console.log('✅ Chatbot routes loaded at /chatbot');
 } catch (err) { console.log('❌ Chatbot routes failed:', err.message); }
+
+try {
+    app.use('/health-exposure', require('./routes/healthExposure'));
+    console.log('✅ Health exposure routes loaded at /health-exposure');
+} catch (err) { console.log('❌ Health exposure routes failed:', err.message); }
 
 try {
     app.use('/api/ai', require('./routes/aiRoutes'));
