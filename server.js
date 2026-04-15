@@ -63,13 +63,13 @@ app.use(async (req, res, next) => {
 });
 
 // ================== BODY PARSING ==================
-app.use(express.json({ limit: '100mb' }));
-app.use(express.urlencoded({ extended: true, limit: '100mb' }));
+app.use(express.json({ limit: '500mb' }));
+app.use(express.urlencoded({ extended: true, limit: '500mb' }));
 
 // ================== MULTER (multi-file, used by AI routes) ==================
 const upload = multer({
     storage: multer.memoryStorage(),
-    limits: { fileSize: 100 * 1024 * 1024, files: 10 },
+    limits: { fileSize: 500 * 1024 * 1024, files: 10 },
     fileFilter: (req, file, cb) => {
         if (file.mimetype.startsWith('audio/') || file.mimetype.startsWith('video/')) {
             cb(null, true);
