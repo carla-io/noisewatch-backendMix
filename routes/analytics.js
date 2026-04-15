@@ -557,4 +557,151 @@ router.post('/send-report-email', async (req, res) => {
   }
 });
 
+// ── USER PERSONAL ANALYTICS ──────────────────────────────────────────────────
+const jwt = require('jsonwebtoken');
+
+function authUser(req, res, next) {
+  const token = req.headers.authorization?.split(' ')[1];
+  if (!token) return res.status(401).json({ error: 'Unauthorized' });
+  try { req.user = jwt.verify(token, process.env.JWT_SECRET); next(); }
+  catch { return res.status(401).json({ error: 'Invalid token' }); }
+}
+
+router.get('/user/personal', authUser, async (req, res) => {
+  try {
+    const userId = req.user.id || req.user._id;
+    const { period = 'weekly' } = req.query;
+    const dateRange = getDateRange(period);
+
+    const [allReports, periodReports] = await Promise.all([
+      NoiseReport.find({ userId }).lean(),
+      NoiseReport.find({ userId, createdAt: { $gte: dateRange.start, $lte: dateRange.end } }).lean(),
+    ]);
+
+    const totalReports    = allReports.length;
+    const periodCount     = periodReports.length;
+    const resolvedCount   = periodReports.filter(r => r.status === 'resolved').length;
+    const pendingCount    = periodReports.filter(r => r.status === 'pending').length;
+    const actionCount     = periodReports.filter(r => r.status === 'action_required').length;
+    const monitoringCount = periodReports.filter(r => r.status === 'monitoring').length;
+
+    // Noise level breakdown
+    const noiseLevels = ['green','yellow','red','critical'].map(level => ({
+      level,
+      count: periodReports.filter(r => r.noiseLevel === level).length,
+    })).filter(n => n.count > 0);
+
+    // Top categories
+    const catMap = {};
+    periodReports.forEach(r => {
+      const key = r.aiSummary?.topDetection || r.reason || 'Unknown';
+      catMap[key] = (catMap[key] || 0) + 1;
+    });
+    const topCategories = Object.entries(catMap)
+      .map(([name, count]) => ({ name, count }))
+      .sort((a, b) => b.count - a.count)
+      .slice(0, 6);
+
+    // Report trend
+    let trendLabels = [], trendData = [];
+    if (period === 'weekly') {
+      trendLabels = ['Mon','Tue','Wed','Thu','Fri','Sat','Sun'];
+      trendData = Array(7).fill(0);
+      periodReports.forEach(r => {
+        const d = new Date(r.createdAt).getDay();
+        trendData[d === 0 ? 6 : d - 1]++;
+      });
+    } else if (period === 'monthly') {
+      trendLabels = Array.from({ length: 30 }, (_, i) => `${i+1}`);
+      trendData = Array(30).fill(0);
+      periodReports.forEach(r => {
+        const day = new Date(r.createdAt).getDate() - 1;
+        if (day < 30) trendData[day]++;
+      });
+    } else if (period === 'yearly') {
+      trendLabels = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+      trendData = Array(12).fill(0);
+      periodReports.forEach(r => { trendData[new Date(r.createdAt).getMonth()]++; });
+    } else {
+      trendLabels = Array.from({ length: 24 }, (_, i) => `${i}h`);
+      trendData = Array(24).fill(0);
+      periodReports.forEach(r => { trendData[new Date(r.createdAt).getHours()]++; });
+    }
+
+    // AI stats
+    const aiReports = periodReports.filter(r => r.aiSummary?.filesAnalyzed > 0);
+    const avgDecibel = aiReports.length > 0
+      ? Math.round(aiReports.reduce((s, r) => s + (r.aiSummary?.averageDecibel || 0), 0) / aiReports.length)
+      : null;
+    const reportableCount = periodReports.filter(r => (r.aiSummary?.reportableCount || 0) > 0).length;
+
+    res.json({
+      success: true,
+      period,
+      summary: {
+        totalReports,
+        periodReports: periodCount,
+        resolvedCount,
+        pendingCount,
+        actionCount,
+        monitoringCount,
+        avgDecibel,
+        reportableCount,
+        resolutionRate: periodCount > 0 ? Math.round((resolvedCount / periodCount) * 100) : 0,
+      },
+      noiseLevels,
+      topCategories,
+      reportStatus: [
+        { status: 'pending',         count: pendingCount,    color: '#999'     },
+        { status: 'monitoring',      count: monitoringCount, color: '#FFC107'  },
+        { status: 'action_required', count: actionCount,     color: '#F44336'  },
+        { status: 'resolved',        count: resolvedCount,   color: '#4CAF50'  },
+      ].filter(s => s.count > 0),
+      trend: { labels: trendLabels, data: trendData },
+    });
+  } catch (err) {
+    console.error('❌ User personal analytics error:', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ── USER NOTIFICATIONS (report status updates) ────────────────────────────────
+router.get('/user/notifications', authUser, async (req, res) => {
+  try {
+    const userId = req.user.id || req.user._id;
+    const reports = await NoiseReport.find({
+      userId,
+      status: { $in: ['monitoring', 'action_required', 'resolved'] },
+    }).sort({ updatedAt: -1 }).limit(30).lean();
+
+    const notifications = reports.map(r => {
+      const statusLabels = {
+        monitoring:      { title: 'Report Being Monitored',    icon: 'eye-outline',              color: '#FFC107' },
+        action_required: { title: 'Action Required on Report', icon: 'alert-circle-outline',     color: '#F44336' },
+        resolved:        { title: 'Report Resolved',           icon: 'checkmark-circle-outline', color: '#4CAF50' },
+      };
+      const info   = statusLabels[r.status] || { title: 'Report Updated', icon: 'notifications-outline', color: '#999' };
+      const reason = r.aiSummary?.topDetection || r.reason || 'Noise Report';
+      const city   = r.location?.address?.city || r.location_address_city || '';
+      return {
+        _id:       r._id,
+        reportId:  r._id,
+        title:     info.title,
+        message:   `Your report "${reason}"${city ? ` in ${city}` : ''} has been updated.`,
+        status:    r.status,
+        icon:      info.icon,
+        color:     info.color,
+        noiseLevel: r.noiseLevel,
+        updatedAt: r.updatedAt || r.createdAt,
+        createdAt: r.createdAt,
+      };
+    });
+
+    res.json({ success: true, notifications, count: notifications.length });
+  } catch (err) {
+    console.error('❌ User notifications error:', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
 module.exports = router;
