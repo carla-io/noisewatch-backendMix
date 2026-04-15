@@ -59,7 +59,7 @@ function populatePost(query) {
 // USER ROUTES
 // ══════════════════════════════════════════════════════════════════════════════
 
-// GET all posts (paginated) — exclude hard-deleted, show soft-deleted as tombstone
+// GET all posts (paginated) — exclude deleted for others, show tombstone only to post owner
 router.get('/posts', auth, async (req, res) => {
   try {
     const page  = parseInt(req.query.page)  || 1;
@@ -69,30 +69,36 @@ router.get('/posts', auth, async (req, res) => {
       populatePost(ForumPost.find().sort({ createdAt: -1 }).skip(skip).limit(limit)),
       ForumPost.countDocuments(),
     ]);
-    const userId = req.user.id || req.user._id;
-    const enriched = posts.map(p => {
-      if (p.isDeleted) {
-        // Return tombstone — user sees reason, no content
+    const userId = String(req.user.id || req.user._id);
+    const enriched = posts
+      .filter(p => {
+        // Hide deleted posts from everyone EXCEPT the post owner
+        if (p.isDeleted && String(p.userId?._id || p.userId) !== userId) return false;
+        return true;
+      })
+      .map(p => {
+        if (p.isDeleted) {
+          // Post owner sees tombstone with reason
+          return {
+            _id:           p._id,
+            userId:        p.userId,
+            isDeleted:     true,
+            deletedReason: p.deletedReason,
+            deletedAt:     p.deletedAt,
+            createdAt:     p.createdAt,
+            likeCount:     0,
+            likedByMe:     false,
+            commentCount:  0,
+            comments:      [],
+          };
+        }
         return {
-          _id:           p._id,
-          userId:        p.userId,
-          isDeleted:     true,
-          deletedReason: p.deletedReason,
-          deletedAt:     p.deletedAt,
-          createdAt:     p.createdAt,
-          likeCount:     0,
-          likedByMe:     false,
-          commentCount:  0,
-          comments:      [],
+          ...p.toObject(),
+          likeCount:    p.likes.length,
+          likedByMe:    p.likes.map(String).includes(userId),
+          commentCount: p.comments.length,
         };
-      }
-      return {
-        ...p.toObject(),
-        likeCount:    p.likes.length,
-        likedByMe:    p.likes.map(String).includes(String(userId)),
-        commentCount: p.comments.length,
-      };
-    });
+      });
     res.json({ success: true, posts: enriched, total, page, pages: Math.ceil(total / limit) });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
