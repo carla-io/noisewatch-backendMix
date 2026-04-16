@@ -36,8 +36,35 @@ router.post("/new-report", upload.array("media", 10), async (req, res) => {
 
     let parsedLocation = null;
     if (req.body.location) {
-      try { parsedLocation = JSON.parse(req.body.location); }
+      try {
+        parsedLocation = JSON.parse(req.body.location);
+        // If address is a string, convert it to object format
+        if (parsedLocation && typeof parsedLocation.address === 'string') {
+          const parts = parsedLocation.address.split(',').map(s => s.trim());
+          parsedLocation.address = {
+            street: parts[0] || parsedLocation.address,
+            city: parts[1] || '',
+            region: parts[2] || '',
+            country: parts[3] || '',
+          };
+        }
+      }
       catch (e) { return res.status(400).json({ message: "Invalid location format." }); }
+    }
+
+    // Fallback: build location from flat fields if JSON parse failed
+    if (!parsedLocation && req.body.location_latitude && req.body.location_longitude) {
+      parsedLocation = {
+        latitude: parseFloat(req.body.location_latitude),
+        longitude: parseFloat(req.body.location_longitude),
+        address: {
+          street: req.body.location_address_street || '',
+          city: req.body.location_address_city || '',
+          region: req.body.location_address_region || '',
+          country: req.body.location_address_country || '',
+        },
+        isManual: req.body.location_is_manual === 'true',
+      };
     }
 
     const attachments = req.files.map(file => ({
