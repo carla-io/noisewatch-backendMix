@@ -78,63 +78,90 @@ router.post("/new-report", upload.array("media", 10), async (req, res) => {
     let parsedAiResults = null;
     let aiSummary = null;
 
-    if (ai_analysis) {
-      try {
-        const rawAiResults = JSON.parse(ai_analysis);
-        if (Array.isArray(rawAiResults)) {
-          parsedAiResults = rawAiResults.map((result, index) => ({
-            fileIndex: result.fileIndex !== undefined ? result.fileIndex : index,
-            fileName: result.fileName || `recording_${index}`,
-            fileType: result.fileType || (attachments[index] ? attachments[index].type : "audio"),
-            detections: result.detections || [],
-            decibel: result.decibel || 0,
-            is_reportable: result.is_reportable || false,
-            severity_name: result.severity_name || "NONE",
-            recommendation: result.recommendation || "",
-            reasons: result.reasons || [],
-            noise_level: result.noise_level || { level: "Medium", value: "yellow", description: "", range: "" },
-            distance: result.distance || null,
-            processing_time: result.processing_time || 0,
-            duration: result.duration || null
-          }));
-
-          const validResults = parsedAiResults.filter(r => r.detections && r.detections.length > 0);
-          if (validResults.length > 0) {
-            let topConfidence = 0, topDetection = null;
-            let totalDecibel = 0, maxDecibel = 0, minDecibel = Infinity;
-            let totalDistance = 0, distanceCount = 0, totalDetections = 0;
-            let reportableCount = 0, severeCount = 0;
-
-            validResults.forEach(result => {
-              if (result.decibel) { totalDecibel += result.decibel; maxDecibel = Math.max(maxDecibel, result.decibel); minDecibel = Math.min(minDecibel, result.decibel); }
-              if (result.distance && result.distance.meters) { totalDistance += result.distance.meters; distanceCount++; }
-              if (result.detections) totalDetections += result.detections.length;
-              if (result.is_reportable) reportableCount++;
-              if (["SEVERE", "CRITICAL"].includes(result.severity_name)) severeCount++;
-              if (result.detections.length > 0) {
-                const top = result.detections[0];
-                if (top.confidence > topConfidence) { topConfidence = top.confidence; topDetection = top.class; }
-              }
-            });
-
-            const bestResult = validResults.find(r => r.distance && r.distance.meters);
-            aiSummary = {
-              topDetection,
-              topConfidence: topConfidence > 0 ? topConfidence : null,
-              averageDecibel: Math.round(totalDecibel / validResults.length),
-              maxDecibel: maxDecibel || null,
-              minDecibel: minDecibel !== Infinity ? minDecibel : null,
-              estimatedDistance: distanceCount > 0 ? Math.round(totalDistance / distanceCount) : null,
-              distanceCategory: bestResult && bestResult.distance ? bestResult.distance.category : null,
-              filesAnalyzed: validResults.length,
-              totalDetections,
-              reportableCount,
-              severeCount
-            };
-          }
+    // Collect per-file AI results from media_0_ai_analysis, media_1_ai_analysis, etc.
+    const aiResultsArray = [];
+    for (let i = 0; i < attachments.length; i++) {
+      const perFileAi = req.body[`media_${i}_ai_analysis`];
+      if (perFileAi) {
+        try {
+          const parsed = JSON.parse(perFileAi);
+          aiResultsArray.push({
+            ...parsed,
+            fileIndex: i,
+            fileName: req.body[`media_${i}_fileName`] || attachments[i]?.fileName || `file_${i}`,
+            fileType: req.body[`media_${i}_type`] || attachments[i]?.type || 'audio',
+          });
+        } catch (e) {
+          console.error(`❌ Error parsing media_${i}_ai_analysis:`, e);
         }
-      } catch (err) {
-        console.error("❌ Error parsing AI analysis:", err);
+      }
+    }
+
+    // Also check top-level ai_analysis field (legacy)
+    if (aiResultsArray.length === 0 && ai_analysis) {
+      try {
+        const raw = JSON.parse(ai_analysis);
+        if (Array.isArray(raw)) raw.forEach((r, i) => aiResultsArray.push({ ...r, fileIndex: i }));
+        else aiResultsArray.push({ ...raw, fileIndex: 0 });
+      } catch (e) {
+        console.error('❌ Error parsing ai_analysis:', e);
+      }
+    }
+
+    if (aiResultsArray.length > 0) {
+      parsedAiResults = aiResultsArray.map((result, index) => ({
+        fileIndex: result.fileIndex !== undefined ? result.fileIndex : index,
+        fileName: result.fileName || `recording_${index}`,
+        fileType: result.fileType || (attachments[index] ? attachments[index].type : 'audio'),
+        detections: result.detections || [],
+        decibel: result.decibel || 0,
+        is_reportable: result.is_reportable || false,
+        severity_name: (() => {
+          const s = result.severity_name || 'NONE';
+          const map = { HIGH: 'SEVERE', CRITICAL: 'CRITICAL', SEVERE: 'SEVERE', MODERATE: 'MODERATE', MILD: 'MILD', NONE: 'NONE' };
+          return map[s.toUpperCase()] || 'NONE';
+        })(),
+        recommendation: result.recommendation || '',
+        reasons: result.reasons || [],
+        noise_level: result.noise_level || { level: 'Medium', value: 'yellow', description: '', range: '' },
+        distance: result.distance || null,
+        processing_time: result.processing_time || 0,
+        duration: result.duration || null,
+      }));
+
+      const validResults = parsedAiResults.filter(r => r.detections && r.detections.length > 0);
+      if (validResults.length > 0) {
+        let topConfidence = 0, topDetection = null;
+        let totalDecibel = 0, maxDecibel = 0, minDecibel = Infinity;
+        let totalDistance = 0, distanceCount = 0, totalDetections = 0;
+        let reportableCount = 0, severeCount = 0;
+
+        validResults.forEach(result => {
+          if (result.decibel) { totalDecibel += result.decibel; maxDecibel = Math.max(maxDecibel, result.decibel); minDecibel = Math.min(minDecibel, result.decibel); }
+          if (result.distance && result.distance.meters) { totalDistance += result.distance.meters; distanceCount++; }
+          if (result.detections) totalDetections += result.detections.length;
+          if (result.is_reportable) reportableCount++;
+          if (['SEVERE', 'CRITICAL'].includes(result.severity_name)) severeCount++;
+          if (result.detections.length > 0) {
+            const top = result.detections[0];
+            if (top.confidence > topConfidence) { topConfidence = top.confidence; topDetection = top.class; }
+          }
+        });
+
+        const bestResult = validResults.find(r => r.distance && r.distance.meters);
+        aiSummary = {
+          topDetection,
+          topConfidence: topConfidence > 0 ? topConfidence : null,
+          averageDecibel: Math.round(totalDecibel / validResults.length),
+          maxDecibel: maxDecibel || null,
+          minDecibel: minDecibel !== Infinity ? minDecibel : null,
+          estimatedDistance: distanceCount > 0 ? Math.round(totalDistance / distanceCount) : null,
+          distanceCategory: bestResult && bestResult.distance ? bestResult.distance.category : null,
+          filesAnalyzed: validResults.length,
+          totalDetections,
+          reportableCount,
+          severeCount,
+        };
       }
     }
 
@@ -146,7 +173,7 @@ router.post("/new-report", upload.array("media", 10), async (req, res) => {
       reason: reason || (aiSummary && aiSummary.topDetection) || "Unknown",
       comment: comment || "",
       location: parsedLocation,
-      geoLocation: parsedLocation
+      geoLocation: (parsedLocation && parsedLocation.latitude && parsedLocation.longitude)
         ? { type: "Point", coordinates: [parsedLocation.longitude, parsedLocation.latitude] }
         : undefined,
       noiseLevel,

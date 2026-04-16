@@ -204,6 +204,8 @@ noiseReportSchema.pre("save", function (next) {
     this.geoLocation = { type: "Point", coordinates: [this.location.longitude, this.location.latitude] };
   } else if (this.location_latitude && this.location_longitude) {
     this.geoLocation = { type: "Point", coordinates: [this.location_longitude, this.location_latitude] };
+  } else {
+    this.geoLocation = undefined;
   }
 
   if (!this.reason && this.aiSummary && this.aiSummary.topDetection) this.reason = this.aiSummary.topDetection;
