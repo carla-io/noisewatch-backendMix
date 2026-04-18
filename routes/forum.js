@@ -52,7 +52,8 @@ function adminAuth(req, res, next) {
 function populatePost(query) {
   return query
     .populate('userId', 'username profilePhoto')
-    .populate('comments.userId', 'username profilePhoto');
+    .populate('comments.userId', 'username profilePhoto')
+    .populate('comments.replies.userId', 'username profilePhoto');
 }
 
 // ══════════════════════════════════════════════════════════════════════════════
@@ -190,6 +191,30 @@ router.delete('/posts/:id/comments/:commentId', auth, async (req, res) => {
     comment.deleteOne();
     await post.save();
     res.json({ success: true });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// POST reply to a specific comment (user)
+router.post('/posts/:id/comments/:commentId/replies', auth, async (req, res) => {
+  try {
+    const userId = req.user.id || req.user._id;
+    const { text } = req.body;
+    if (!text?.trim()) return res.status(400).json({ error: 'Reply cannot be empty.' });
+    if (containsBadWord(text)) return res.status(400).json({ error: 'Your reply contains inappropriate language. Please revise it.' });
+    const post = await ForumPost.findById(req.params.id);
+    if (!post) return res.status(404).json({ error: 'Post not found' });
+    const comment = post.comments.id(req.params.commentId);
+    if (!comment) return res.status(404).json({ error: 'Comment not found' });
+    comment.replies.push({ userId, text: text.trim() });
+    await post.save();
+    if (String(comment.userId) !== String(userId)) {
+      await ForumNotification.create({
+        recipientId: comment.userId, senderId: userId, postId: post._id,
+        type: 'comment', message: `replied to your comment: "${text.trim().slice(0, 50)}${text.length > 50 ? '...' : ''}"`,
+      });
+    }
+    const updated = await populatePost(ForumPost.findById(post._id));
+    res.json({ success: true, comments: updated.comments });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
@@ -337,6 +362,30 @@ router.post('/admin/posts/:id/comments', adminAuth, async (req, res) => {
         postId:      post._id,
         type:        'comment',
         message:     `An admin replied: "${text.trim().slice(0, 50)}${text.length > 50 ? '...' : ''}"`,
+      });
+    }
+    const updated = await populatePost(ForumPost.findById(post._id));
+    res.json({ success: true, comments: updated.comments });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// POST admin reply to a specific comment
+router.post('/admin/posts/:id/comments/:commentId/replies', adminAuth, async (req, res) => {
+  try {
+    const userId = req.user.id || req.user._id;
+    const { text } = req.body;
+    if (!text?.trim()) return res.status(400).json({ error: 'Reply cannot be empty.' });
+    const post = await ForumPost.findById(req.params.id);
+    if (!post) return res.status(404).json({ error: 'Post not found' });
+    const comment = post.comments.id(req.params.commentId);
+    if (!comment) return res.status(404).json({ error: 'Comment not found' });
+    comment.replies.push({ userId, text: text.trim(), isAdmin: true });
+    await post.save();
+    // Notify the comment owner
+    if (String(comment.userId) !== String(userId)) {
+      await ForumNotification.create({
+        recipientId: comment.userId, senderId: userId, postId: post._id,
+        type: 'comment', message: `An admin replied to your comment: "${text.trim().slice(0, 50)}${text.length > 50 ? '...' : ''}"`,
       });
     }
     const updated = await populatePost(ForumPost.findById(post._id));

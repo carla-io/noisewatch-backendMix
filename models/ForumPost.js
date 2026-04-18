@@ -1,9 +1,17 @@
 const mongoose = require('mongoose');
 
+const ReplySchema = new mongoose.Schema({
+  userId:    { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
+  text:      { type: String, required: true, maxlength: 500 },
+  isAdmin:   { type: Boolean, default: false },
+  createdAt: { type: Date, default: Date.now },
+});
+
 const CommentSchema = new mongoose.Schema({
   userId:    { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
   text:      { type: String, required: true, maxlength: 500 },
   isAdmin:   { type: Boolean, default: false },
+  replies:   [ReplySchema],
   createdAt: { type: Date, default: Date.now },
 });
 
