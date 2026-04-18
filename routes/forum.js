@@ -301,4 +301,86 @@ router.delete('/admin/posts/:id/comments/:commentId', adminAuth, async (req, res
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
+// POST create post as admin (no bad-word filter, labeled as admin)
+router.post('/admin/posts', adminAuth, upload.single('media'), async (req, res) => {
+  try {
+    const userId = req.user.id || req.user._id;
+    const { text } = req.body;
+    if (!text?.trim() && !req.file) return res.status(400).json({ error: 'Post must have text or media.' });
+    let mediaUrl = null, mediaType = null, publicId = null;
+    if (req.file) {
+      mediaUrl  = req.file.path;
+      publicId  = req.file.filename;
+      mediaType = req.file.mimetype?.startsWith('video/') ? 'video' : 'image';
+    }
+    const post = await ForumPost.create({ userId, text: text?.trim() || '', mediaUrl, mediaType, publicId, isAdminPost: true });
+    const populated = await populatePost(ForumPost.findById(post._id));
+    res.status(201).json({ success: true, post: populated });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// POST add comment as admin (no bad-word filter)
+router.post('/admin/posts/:id/comments', adminAuth, async (req, res) => {
+  try {
+    const userId = req.user.id || req.user._id;
+    const { text } = req.body;
+    if (!text?.trim()) return res.status(400).json({ error: 'Comment cannot be empty.' });
+    const post = await ForumPost.findById(req.params.id);
+    if (!post) return res.status(404).json({ error: 'Post not found' });
+    post.comments.push({ userId, text: text.trim(), isAdmin: true });
+    await post.save();
+    // Notify post owner if admin is commenting on someone else's post
+    if (String(post.userId) !== String(userId)) {
+      await ForumNotification.create({
+        recipientId: post.userId,
+        senderId:    userId,
+        postId:      post._id,
+        type:        'comment',
+        message:     `An admin replied: "${text.trim().slice(0, 50)}${text.length > 50 ? '...' : ''}"`,
+      });
+    }
+    const updated = await populatePost(ForumPost.findById(post._id));
+    res.json({ success: true, comments: updated.comments });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// Allow admin to delete any post via the regular user route (override ownership check)
+router.delete('/posts/:id/admin', adminAuth, async (req, res) => {
+  try {
+    const { reason } = req.body;
+    const post = await ForumPost.findById(req.params.id);
+    if (!post) return res.status(404).json({ error: 'Post not found' });
+    post.isDeleted     = true;
+    post.deletedReason = reason || 'Removed by admin';
+    post.deletedBy     = 'admin';
+    post.deletedAt     = new Date();
+    if (post.publicId) {
+      await cloudinary.uploader.destroy(post.publicId, { resource_type: 'auto' }).catch(() => {});
+      post.mediaUrl = null; post.mediaType = null; post.publicId = null;
+    }
+    await post.save();
+    await ForumNotification.create({
+      recipientId: post.userId,
+      senderId:    req.user.id || req.user._id,
+      postId:      post._id,
+      type:        'removed',
+      message:     `Your post was removed by an admin. Reason: ${reason || 'Removed by admin'}`,
+    });
+    res.json({ success: true });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// Allow admin to delete any comment via the regular user route
+router.delete('/posts/:id/comments/:commentId/admin', adminAuth, async (req, res) => {
+  try {
+    const post = await ForumPost.findById(req.params.id);
+    if (!post) return res.status(404).json({ error: 'Post not found' });
+    const comment = post.comments.id(req.params.commentId);
+    if (!comment) return res.status(404).json({ error: 'Comment not found' });
+    comment.deleteOne();
+    await post.save();
+    res.json({ success: true });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
 module.exports = router;
